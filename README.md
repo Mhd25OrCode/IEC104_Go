@@ -1,18 +1,27 @@
 # IEC 60870-5-104 Client, Go
 
 A minimal IEC 60870-5-104 ("IEC 104") client written in Go on
-[`wendy512/go-iecp5`](https://github.com/wendy512/go-iecp5) v1.2.5 (`cs104`
-transport + ASDU codec).
+[`otfabric/go-iec60870-5`](https://github.com/otfabric/go-iec60870-5) v0.10.0
+(`iec104/client` transport + `asdu` codec), the same library MSL5 uses.
 
 **MSL5 is the IEC 104 server** and listens on a port; **this program is the TCP
 client that dials MSL5**, sends STARTDT, **sends control commands `C_*`** (COT 6,
-seven types, see below) and **receives the monitoring frames `M_*`** MSL5 sends
-cyclically (COT 3), keeping them in a monitoring image keyed by CA + IOA. The
-roles are deliberately inverted on the application level (see
-[`VK_IEC104_MIGRATION.md`](VK_IEC104_MIGRATION.md)). The client never sends
-`M_*`, never answers confirmations (COT 7/10) and never answers general
+three types, see below) and **receives the monitoring frames `M_*`** MSL5 sends
+(COT 3), keeping them in a monitoring image keyed by CA + IOA. The client never
+sends `M_*`, never answers confirmations (COT 7/10) and never answers general
 interrogation, counter interrogation, read, clock sync, test or reset requests;
 such frames are ignored (logged with `-log-frames`).
+
+**Supported ASDU types (exactly six; everything else is ignored):**
+
+| Direction | Type | Meaning |
+| :-- | :-- | :-- |
+| VK → MSL5 | `C_SC_NA_1` (45) | single command |
+| VK → MSL5 | `C_SE_TC_1` (63) | float setpoint with CP56Time2a |
+| VK → MSL5 | `C_BO_TA_1` (64) | 32-bit bitstring command with CP56Time2a |
+| MSL5 → VK | `M_SP_TB_1` (30) | single point with CP56Time2a |
+| MSL5 → VK | `M_BO_TB_1` (33) | 32-bit bitstring with CP56Time2a |
+| MSL5 → VK | `M_ME_TF_1` (36) | float measurement with CP56Time2a |
 
 Run exactly **one** instance per MSL5: MSL5 keeps one session ("newest wins"), so
 two instances kick each other out through auto-reconnect.
@@ -21,17 +30,15 @@ two instances kick each other out through auto-reconnect.
 
 ```
 iec104_client/        IEC 104 client
-  main.go             flags, newClient() wiring (STARTDT, connect/lost handlers), shutdown
-  client_handler.go   cs104.ClientHandlerInterface adapter (ASDUs -> station, rest ignored)
-  handler.go          station: monitoring image (M_*), recorded confirmations (COT 7/10)
-  confirm.go          coa() and newCommandASDU() fresh-ASDU helpers
-  sender.go           command sender: C_* with COT 6, periodic + send-on-change
-  handler_test.go     unit tests with a capture connection
-  loopback_test.go    client against a real cs104 server on 127.0.0.1
+  main.go             flags, newClient() wiring (auto STARTDT, state handler), connectLoop, shutdown
+  handler.go          station (client.Handler): monitoring image (M_*), confirmations (COT 7/10)
+  sender.go           command sender: C_* with COT 6, periodic + send-on-change, buildCommand()
+  handler_test.go     unit tests (encode/decode round trips, image, sender with a fake transport)
+  loopback_test.go    client against a real library server on 127.0.0.1
 build.sh              cross-build a static linux/arm64 binary into dist/ (CGO off)
 pull.sh               token-authenticated fast-forward pull from GitHub (Raspberry Pi)
 deploy/               systemd unit iec104-client.service + install.sh / uninstall.sh
-docs/                 architecture.md, iec104_library_bug_report.md
+docs/                 architecture.md, iec104_library_bug_report.md (historical)
 ```
 
 See [`docs/architecture.md`](docs/architecture.md) for the design.
@@ -49,7 +56,7 @@ go test ./...         # unit + loopback tests (loopback binds 127.0.0.1 on a fre
 # same, with one line per ASDU sent to / received from MSL5 (TX/RX)
 .\iec104-client.exe -msl5-host 192.168.1.10 -ca 1 -log-frames
 
-# same, with the library's frame/decode log
+# same, with the library's connection log
 .\iec104-client.exe -msl5-host 192.168.1.10 -ca 1 -verbose
 ```
 
@@ -60,80 +67,58 @@ go test ./...         # unit + loopback tests (loopback binds 127.0.0.1 on a fre
 | `-ca` | `1` | Common Address of all outgoing commands (incoming `M_*` are keyed by their own CA) |
 | `-cmd-interval` | `10s` | period of the command cycle; `0` = only send-on-change (nothing is sent on connect) |
 | `-cmd-on-change` | `true` | send the commands immediately (debounced 100 ms) when a command value changes |
-| `-reconnect` | `2s` | delay between reconnect attempts |
+| `-reconnect` | `2s` | initial dial retry / reconnect delay (the library backs off up to 30 s) |
 | `-duration` | `0` | run this long, then exit (`0` = until Ctrl+C / SIGTERM) |
-| `-log-frames` | `false` | log one line per ASDU sent to / received from MSL5 (`TX`/`RX`, no library internals) |
-| `-verbose` | `false` | enable `-log-frames` plus the go-iecp5 library log (raw frames, frame bookkeeping, decode errors) |
+| `-log-frames` | `false` | log one line per ASDU sent to / received from MSL5 (`TX`/`RX`) |
+| `-verbose` | `false` | enable `-log-frames` plus the go-iec60870-5 library log |
 
-The library reconnects forever, so MSL5 may start later or restart. Wire
-parameters are the library default `asdu.ParamsWide` (COT 2 bytes, CA 2 bytes,
-IOA 3 bytes) and the default cs104 timers; MSL5's `TESTFR` keep-alive is answered
-by the library.
+The client keeps dialling until MSL5 is reachable and the library then
+reconnects by itself, so MSL5 may start later or restart. Wire parameters are the
+library default `asdu.IEC104` (COT 2 bytes, CA 2 bytes, IOA 3 bytes); `TESTFR`
+is answered by the library.
 
 ## Commands sent (VK → MSL5)
 
-The sender holds one command point per type MSL5 accepts. Every frame is built
-fresh, one information object per ASDU (`SQ=0`), always with **COT 6**, CA =
-`-ca`:
+The sender holds one command point per type. Every frame is built fresh, one
+information object per ASDU (`SQ=0`), always with **COT 6**, CA = `-ca`:
 
-| IOA | Type | Value type | IOA High | IOA Middle | IOA Low |
-| :-- | :-- | :-- | :-- | :-- | :-- |
-| 100 | `C_SC_NA_1` | bool | 0 | 0 | 100 |
-| 200 | `C_DC_NA_1` | 0..3 (clamped) | 0 | 0 | 200 |
-| 250 | `C_RC_NA_1` | 0..3 (clamped) | 0 | 0 | 250 |
-| 301 | `C_SE_NA_1` | raw int16, **not** divided by 32768 | 0 | 1 | 45 |
-| 303 | `C_SE_NB_1` | int16 | 0 | 1 | 47 |
-| 302 | `C_SE_NC_1` | float32 | 0 | 1 | 46 |
-| 400 | `C_BO_NA_1` | uint32 | 0 | 1 | 144 |
+| IOA | Type | Value type | Time tag |
+| :-- | :-- | :-- | :-- |
+| 100 | `C_SC_NA_1` | bool (execute, not select) | none |
+| 302 | `C_SE_TC_1` | float32 | CP56Time2a, taken when the frame is built |
+| 400 | `C_BO_TA_1` | uint32 | CP56Time2a, taken when the frame is built |
 
 The value in this table is only the fallback. As soon as MSL5 has reported the
-point, a monitoring frame for the **same CA (`-ca`) + IOA** that maps onto the
-command type supplies the value instead:
+point, a monitoring frame for the **same CA (`-ca`) + IOA** supplies the value:
 
 | Incoming `M_*` | Feeds |
 | :-- | :-- |
-| `M_SP_NA_1` (bool) | `C_SC_NA_1` |
-| `M_DP_NA_1` (0..3) | `C_DC_NA_1` |
-| `M_ME_NB_1` (int16) | `C_SE_NB_1` |
-| `M_ME_NC_1`, `M_ME_TF_1` (float32) | `C_SE_NC_1` |
+| `M_SP_TB_1` (bool) | `C_SC_NA_1` |
+| `M_ME_TF_1` (float32) | `C_SE_TC_1` |
+| `M_BO_TB_1` (uint32) | `C_BO_TA_1` |
 
-`C_SE_NA_1`, `C_RC_NA_1` and `C_BO_NA_1` have no compatible monitoring type in
-MSL5's contract (no `M_ME_NA_1`, and a counter reading is not a bit string), so
-they always carry the configured value; the same applies to a point whose
-monitoring row carries another CA. The lookup happens while a round is built:
-a received frame never triggers a send by itself, the next round carries the
-updated value (the `TX` log line shows it).
-
-Commands are sent only while the session is active: every `-cmd-interval`, and
-≤ 100 ms after a value changed (`-cmd-on-change`). Send errors
-(`ErrNotActive`, `ErrUseClosedConnection`) are dropped silently,
-`ErrBufferFulled` is logged at most every 10 s.
+A received frame never triggers a send by itself; the next round carries the
+updated value (the `TX` log line shows it). Commands are sent only while data
+transfer is started: every `-cmd-interval`, and ≤ 100 ms after a value changed.
+Send errors caused by reconnects are dropped silently, a full send window is
+logged at most every 10 s.
 
 ## Monitoring received (MSL5 → VK)
 
-`M_SP_NA_1`, `M_DP_NA_1`, `M_ME_NC_1`, `M_ME_TF_1`, `M_ME_NB_1` and `M_IT_NA_1`
-(including `SQ=1` / several objects) are stored in the monitoring image keyed by
-the frame's CA + IOA with value, quality and time tag (`station.Snapshot()`).
-Other types are only logged with `-log-frames`.
+`M_SP_TB_1`, `M_BO_TB_1` and `M_ME_TF_1` (including several objects per ASDU) are
+stored in the monitoring image keyed by the frame's CA + IOA with value,
+quality and the **CP56Time2a exactly as received** (`asdu.Timestamp`, including
+the IV, SU and substituted flags; `station.Snapshot()`). All other types,
+including the former `M_SP_NA_1`, `M_DP_NA_1`, `M_ME_NB_1`, `M_ME_NC_1` and
+`M_IT_NA_1`, are only logged with `-log-frames`.
 
-COT 7 / COT 10 command frames are recorded as confirmations and neither executed
-nor answered, so MSL5's `ActCon` mirror can never re-arm the sender. Received
-data never triggers an outgoing frame; the next command round picks the value
-up for the mapped types (see "Commands sent" above).
-
-At default verbosity only lifecycle lines are printed (connected, STARTDT
-confirmed, connection lost, unexpected send failures). `-log-frames` adds one
-`TX`/`RX` line per ASDU — every sent `C_*`, received `M_*`, confirmation and
-ignored type — for example:
+COT 7 / COT 10 frames of the three command types are recorded as confirmations
+and neither executed nor answered, so MSL5's mirror can never re-arm the sender.
 
 ```text
-[client] TX TID<C_SC_NA_1> COT<Activation> CA=1 IOA=100 value=false
-[client] RX TID<M_ME_NC_1> COT<Spontaneous> CA=1 IOA=301 value=12.5 qds=0x00
+[client] TX C_SC_NA_1 activation ca=1 ... CA=1 IOA=100 value=false
+[client] RX M_ME_TF_1 CA=1 IOA=302 value=12.5 qds=0x00 time=2026-11-30T12:34:56.789Z iv=false
 ```
-
-`-verbose` implies `-log-frames` and additionally enables the go-iecp5 library
-log (raw APDUs, frame bookkeeping, ASDU decode errors). The shipped systemd
-unit passes `-log-frames`.
 
 ## Tests
 
@@ -141,51 +126,41 @@ unit passes `-log-frames`.
 
 | Test | Checks |
 | :-- | :-- |
-| `TestIncomingMonitoringUpdatesImage`, `...UsesFrameCA`, `...MultipleInfoObjects` | the six `M_*` types land in the image keyed by frame CA + IOA, quality/time kept, `SQ=1` |
-| `TestConfirmationIsNotExecuted`, `TestRejectedTypeGetsNoReply` | COT 7/10/6/8 command frames and unsupported types are never executed or answered |
-| `TestFrameLogGating` | no TX/RX output at default verbosity; `-log-frames` prints both |
-| `TestOutOfScopeRequestsAreNotAnswered` | GI, CI, read and clock sync are not answered |
-| `TestOutgoingCommandsUseActivation`, `TestDoubleCommandValueIsClamped` | all seven types: COT 6, CA, IOA, value, one object per ASDU |
-| `TestCommandValueComesFromImage`, `...TypeMismatchKeepsDefault`, `...IgnoresOtherCA`, `TestImageUpdateDoesNotSend` | commands carry the `M_*` value for the same CA + IOA, unmapped types keep the default, a received frame never sends |
-| `TestSendOnChange`, `TestSenderIdempotent`, `TestSendErrorsAreNotFatal` | send-on-change, Start/Stop concurrency, send errors |
-| `TestLoopbackAgainstRealServer`, `TestNoCommandLoop` | real client against an MSL5-like `cs104` server: STARTDT, commands + ActCon mirror, monitoring image, no loop, resume after server restart |
+| `TestMonitoringTypesAndCP56Preserved`, `TestInvalidTimeFlagPreserved` | the three `M_*_T*` types survive an encode/decode round trip with value, quality, CP56Time2a and IV/SU flags |
+| `TestUnsupportedTypesAreIgnored`, `TestConfirmationIsRecordedNotExecuted` | other types never enter the image; COT 6 is ignored, COT 7 recorded |
+| `TestCommandValueMapping` | commands take the matching monitoring type for the same CA + IOA only |
+| `TestBuildCommandTypesAndTime`, `TestBuildCommandRejectsBadInput`, `TestDefaultCommandPointsAreSupported` | type IDs 45/63/64 on the wire, COT 6, CP56Time2a on 63/64; every other type or a wrong value type is rejected |
+| `TestSenderUsesImageValuesAndStopsCleanly`, `TestSendOnChange`, `TestSendErrorAbortsRoundWithoutPanic` | sender rounds, image values, send-on-change, Start/Stop |
+| `TestFrameLogGating` | no TX/RX output at default verbosity |
+| `TestLoopbackAgainstRealServer`, `TestNoCommandLoop` | real client against an MSL5-like library server: STARTDT, commands + COT 7, monitoring image with CP56Time2a, no loop, resume after server restart |
 
 ## Key implementation points
 
-* **Do not use `wendy512/iec104/client`**: its wrapper gives callbacks no
-  connection. This program uses `cs104.Client` directly, which implements
-  `asdu.Connect`.
-* **STARTDT comes from this side** (`SetOnConnectHandler` → `SendStartDt`).
-  Sending is only possible after the confirmation, so the sender starts in
-  `SetServerActiveHandler` and stops in `SetConnectionLostHandler`.
-* **Never `SendReplyMirror`**: the `Get*Cmd()` getters consume the
-  information-object buffer, so a mirror would be truncated. All frames are
-  built fresh. The COT 44 mirror MSL5 used to return for the old `M_*` reports
-  came from MSL5's server library, not from this client.
+* **STARTDT comes from this side**: the library sends it on connect
+  (`WithAutoStart`, default). The sender starts when the state handler reports
+  `Started` and stops on any other state.
+* **Fire-and-forget commands**: `Client.Send` is used instead of the blocking
+  `Client.Command`, so the periodic cycle never waits for a confirmation; COT 7
+  arrives through the handler and is recorded.
+* **Time-tagged types are chosen by the library**: a non-zero `Time` on
+  `SetpointFloat` / `BitstringCommand` yields `C_SE_TC_1` / `C_BO_TA_1`;
+  `buildCommand` verifies the resulting type ID.
 * **Command values follow the monitoring image**: `sender.commandValue` asks
-  `station.CommandValue` for the point (`-ca` + IOA) before every send, so a
-  point MSL5 reports gets its last reported value. Read-only lookup inside a
-  round, never an RX-triggered send.
-
-## Library limitation
-
-`asdu.infoObjSize` has no entry for Type IDs 58–64 (`C_SC_TA_1` … `C_BO_TA_1`),
-so frames of those types are dropped by the library before any handler runs.
-MSL5 never sends them. Details: [`docs/iec104_library_bug_report.md`](docs/iec104_library_bug_report.md).
+  `station.CommandValue` before every send. Read-only lookup, never an
+  RX-triggered send.
 
 ## End-to-end with MSL5
 
 1. Enable the MSL5 server: `PUT <api>/api/iec104/server` with
    `{"enabled":true,"ipAddress":"0.0.0.0","port":2404}` (state `listening`).
-2. Create an IN row (MSL5 → `M_*`, e.g. `M_ME_NC_1`, CA 1, IOA 301) and an OUT
+2. Create an IN row (MSL5 → `M_*`, e.g. `M_ME_TF_1`, CA 1, IOA 302) and an OUT
    row (VK → `C_*`, e.g. `C_SC_NA_1`, CA 1, IOA 100) with linked channels.
 3. Start `iec104-client -msl5-host <msl5-ip> -msl5-port 2404 -ca 1 -cmd-interval 10s -log-frames`.
 
 Expected: MSL5 reports `connected`, then `active`; the client log shows the IN
-row's `M_*` values; the OUT row's `responsePayload` shows the `C_*` frame with
-`cot.cause: 7` and the linked channel changes; no COT 44 / `unhandled ASDU`
-lines appear. Stopping MSL5 makes the client log reconnect attempts and resume
-sending after the next STARTDT.
+row's `M_*` values; the OUT row shows the `C_*` frame with COT 7 and the linked
+channel changes. This end-to-end run against a real MSL5 has **not** been done
+for this migration (see `docs/architecture.md`, "Open items").
 
 ## Pull / update (`pull.sh`)
 
@@ -312,6 +287,6 @@ files and deletes `/opt/iec104/`.
 ## Documentation
 
 * [`docs/architecture.md`](docs/architecture.md) — file responsibilities,
-  dispatch and confirmation flow, concurrency, MSL5 contract, testing approach.
+  session lifecycle, encoding/CP56Time2a, concurrency, testing, open items.
 * [`docs/iec104_library_bug_report.md`](docs/iec104_library_bug_report.md) —
-  the two go-iecp5 defects this client works around.
+  historical: defects of the former `wendy512/go-iecp5` library (no longer used).

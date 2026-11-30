@@ -1,2 +1,2 @@
-github.com/wendy512/go-iecp5 v1.2.5 h1:jQqIVOV6nHy+YD0Llj6jQN5a9NZEx704ouoVuARfMvI=
-github.com/wendy512/go-iecp5 v1.2.5/go.mod h1:d5koVsFZF0IV2JYznykSLJy6d29mHvXlNqm6GvvJQ0k=
+github.com/otfabric/go-iec60870-5 v0.10.0 h1:VLRuj1x+S1PmofMjCD/wfwmdH3OUx6Lry7uOi5+G16U=
+github.com/otfabric/go-iec60870-5 v0.10.0/go.mod h1:jFXurT765QjUAV8EX3GgP5P+mCE7Ale0CDhWtBD+z+I=

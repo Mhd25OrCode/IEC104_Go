@@ -1,111 +1,32 @@
 package main
 
 import (
+	"context"
+	"io"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/wendy512/go-iecp5/asdu"
-	"github.com/wendy512/go-iecp5/cs104"
+	"github.com/otfabric/go-iec60870-5/asdu"
+	iec104 "github.com/otfabric/go-iec60870-5/iec104"
+	"github.com/otfabric/go-iec60870-5/iec104/server"
 )
 
-// msl5LikeServer mimics MSL5's server behaviour: accepts the seven command
-// types with COT 6 and mirrors them as ActCon, ignores other causes, rejects
-// everything else with an error (the library then answers COT 44).
-type msl5LikeServer struct {
-	mu      sync.Mutex
-	cmds    []*asdu.ASDU
-	raws    [][]byte // same order as cmds, decoded lazily by lastValue
-	session asdu.Connect
-}
-
-func (s *msl5LikeServer) ASDUHandler(c asdu.Connect, p *asdu.ASDU) error {
-	if !isCommandType(p.Type) {
-		return asdu.ErrTypeIDNotMatch
-	}
-	if p.Identifier.Coa.Cause != asdu.Activation {
-		return nil
-	}
-	s.mu.Lock()
-	raw, err := p.MarshalBinary()
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
 	if err != nil {
-		s.mu.Unlock()
-		return err
+		t.Fatal(err)
 	}
-	s.cmds = append(s.cmds, p)
-	s.raws = append(s.raws, raw)
-	s.mu.Unlock()
-	return p.SendReplyMirror(c, asdu.ActivationCon)
-}
-func (s *msl5LikeServer) InterrogationHandler(asdu.Connect, *asdu.ASDU, asdu.QualifierOfInterrogation) error {
-	return nil
-}
-func (s *msl5LikeServer) CounterInterrogationHandler(asdu.Connect, *asdu.ASDU, asdu.QualifierCountCall) error {
-	return nil
-}
-func (s *msl5LikeServer) ReadHandler(asdu.Connect, *asdu.ASDU, asdu.InfoObjAddr) error { return nil }
-func (s *msl5LikeServer) ClockSyncHandler(asdu.Connect, *asdu.ASDU, time.Time) error   { return nil }
-func (s *msl5LikeServer) ResetProcessHandler(asdu.Connect, *asdu.ASDU, asdu.QualifierOfResetProcessCmd) error {
-	return nil
-}
-func (s *msl5LikeServer) DelayAcquisitionHandler(asdu.Connect, *asdu.ASDU, uint16) error { return nil }
-
-func (s *msl5LikeServer) received(typ asdu.TypeID) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := 0
-	for _, a := range s.cmds {
-		if a.Type == typ {
-			n++
-		}
-	}
-	return n
-}
-
-func (s *msl5LikeServer) total() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.cmds)
-}
-
-// lastValue decodes the newest command of type typ the server received. The
-// frames are re-decoded from the raw bytes recorded per command, so the
-// getters' buffer consumption cannot truncate the ActCon mirror.
-func (s *msl5LikeServer) lastValue(t *testing.T, typ asdu.TypeID) (asdu.InfoObjAddr, any, bool) {
-	t.Helper()
-	s.mu.Lock()
-	raws := append([][]byte(nil), s.raws...)
-	s.mu.Unlock()
-	for i := len(raws) - 1; i >= 0; i-- {
-		sf := asdu.NewASDU(asdu.ParamsWide, asdu.Identifier{})
-		if err := sf.UnmarshalBinary(raws[i]); err != nil {
-			t.Fatalf("received frame %d does not decode: %v", i, err)
-		}
-		if sf.Type == typ {
-			ioa, v := commandInfo(t, sf)
-			return ioa, v, true
-		}
-	}
-	return 0, nil, false
-}
-
-func (s *msl5LikeServer) conn() asdu.Connect {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.session
-}
-
-func startMSL5LikeServer(t *testing.T, addr string, h *msl5LikeServer) *cs104.Server {
-	t.Helper()
-	srv := cs104.NewServer(h)
-	srv.SetOnConnectionHandler(func(c asdu.Connect) {
-		h.mu.Lock()
-		h.session = c
-		h.mu.Unlock()
-	})
-	go srv.ListenAndServer(addr)
-	return srv
+	os.Stdout = w
+	fn()
+	_ = w.Close()
+	os.Stdout = old
+	out, _ := io.ReadAll(r)
+	return string(out)
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -130,88 +51,161 @@ func freeAddr(t *testing.T) string {
 	return l.Addr().String()
 }
 
-// TestLoopbackAgainstRealServer runs the real client wiring against a cs104
-// server: STARTDT, monitoring frames into the image, one command per point and
-// tick, no command loop after the ActCon mirror, and resume after the server
-// restarts.
-func TestLoopbackAgainstRealServer(t *testing.T) {
-	addr := freeAddr(t)
-	h := &msl5LikeServer{}
-	srv := startMSL5LikeServer(t, addr, h)
+// msl5LikeServer mimics MSL5: it accepts the three command types with COT 6,
+// confirms them with COT 7 and refuses every other command type.
+type msl5LikeServer struct {
+	mu      sync.Mutex
+	cmds    []*asdu.ASDU
+	session *server.Session
+	srv     *server.Server
+}
 
-	const interval = 300 * time.Millisecond
+func (h *msl5LikeServer) handle(s *server.Session, req *asdu.ASDU) {
+	if req.Cause != asdu.CauseActivation {
+		return
+	}
+	h.mu.Lock()
+	h.cmds = append(h.cmds, req)
+	h.mu.Unlock()
+	_ = s.Confirm(req)
+}
+
+func (h *msl5LikeServer) reject(s *server.Session, req *asdu.ASDU) {
+	_ = s.Reject(req, asdu.CauseUnknownType)
+}
+
+func (h *msl5LikeServer) total() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.cmds)
+}
+
+func (h *msl5LikeServer) last(typ asdu.TypeID) *asdu.ASDU {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i := len(h.cmds) - 1; i >= 0; i-- {
+		if h.cmds[i].Type == typ {
+			return h.cmds[i]
+		}
+	}
+	return nil
+}
+
+func (h *msl5LikeServer) current() *server.Session {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.session
+}
+
+func startMSL5LikeServer(t *testing.T, addr string) *msl5LikeServer {
+	t.Helper()
+	h := &msl5LikeServer{}
+	mux := server.NewMux()
+	mux.HandleFunc(cmdSingle, h.handle)
+	mux.HandleFunc(cmdSetFloat, h.handle)
+	mux.HandleFunc(cmdBitstr, h.handle)
+	srv, err := server.New(mux, server.WithCommonAddrs(1),
+		server.WithStateHandler(func(s *server.Session, state iec104.State, _ error) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if state == iec104.StateStarted {
+				h.session = s
+			}
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.srv = srv
+	var ln net.Listener
+	for i := 0; i < 50; i++ {
+		if ln, err = net.Listen("tcp", addr); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return h
+}
+
+func startClient(t *testing.T, addr string, interval time.Duration) (*sender, *station) {
+	t.Helper()
 	cli, snd, st, err := newClient(addr, 1, interval, false, 100*time.Millisecond, logConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		snd.Stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	go connectLoop(ctx, cli, 100*time.Millisecond)
+	t.Cleanup(func() {
+		cancel()
 		_ = cli.Close()
-	}()
+		snd.Stop()
+	})
+	return snd, st
+}
+
+// TestLoopbackAgainstRealServer runs the real client wiring against the
+// library's server: STARTDT, one round of the three command types with
+// CP56Time2a, monitoring frames into the image, command values taken from the
+// image, no command loop after the COT 7 confirmations, and resume after the
+// server restarts.
+func TestLoopbackAgainstRealServer(t *testing.T) {
+	addr := freeAddr(t)
+	h := startMSL5LikeServer(t, addr)
+
+	const interval = 300 * time.Millisecond
+	_, st := startClient(t, addr, interval)
 
 	points := len(defaultCommandPoints())
 	waitFor(t, "first command round", func() bool { return h.total() >= points })
-	if h.received(asdu.C_SC_NA_1) < 1 || h.received(asdu.C_BO_NA_1) < 1 {
-		t.Error("expected commands of every configured type")
+	for _, typ := range []asdu.TypeID{asdu.C_SC_NA_1, asdu.C_SE_TC_1, asdu.C_BO_TA_1} {
+		if h.last(typ) == nil {
+			t.Errorf("server never received %v", typ)
+		}
+	}
+	if o, ok := h.last(asdu.C_SE_TC_1).First().(asdu.SetpointFloat); !ok || o.Time.IsZero() || o.Time.Invalid {
+		t.Errorf("C_SE_TC_1 lacks a valid CP56Time2a: %+v", o)
 	}
 
-	waitFor(t, "session", func() bool { return h.conn() != nil })
-	for _, build := range monitoringFrames(1) {
-		if err := build(h.conn()); err != nil {
+	waitFor(t, "session", func() bool { return h.current() != nil })
+	for _, f := range monitoringFrames(1, ts) {
+		if err := h.current().Send(context.Background(), f); err != nil {
 			t.Fatal(err)
 		}
 	}
-	waitFor(t, "monitoring image", func() bool { return len(st.Snapshot()) == 6 })
-	waitFor(t, "confirmations recorded", func() bool {
+	waitFor(t, "monitoring image", func() bool { return len(st.Snapshot()) == 3 })
+	if v := st.Snapshot()[pointKey{1, 302}]; !v.Time.Equal(ts) || v.Value != float32(12.5) {
+		t.Errorf("image point %+v lost value or CP56Time2a", v)
+	}
+	waitFor(t, "confirmation recorded", func() bool {
 		_, ok := st.Confirmation(pointKey{1, 100})
 		return ok
 	})
-
-	// The next round carries the value MSL5 reported for the same CA + IOA.
 	waitFor(t, "command value from the monitoring image", func() bool {
-		ioa, v, ok := h.lastValue(t, asdu.C_SC_NA_1)
-		return ok && ioa == 100 && v == true
+		o, ok := h.last(asdu.C_BO_TA_1).First().(asdu.BitstringCommand)
+		return ok && o.Value == 0xDEADBEEF
 	})
-	if ioa, v, ok := h.lastValue(t, asdu.C_SE_NB_1); !ok || ioa != 303 || v != int16(-42) {
-		t.Errorf("C_SE_NB_1 = IOA %d value %v (%v), want IOA 303 value -42", ioa, v, ok)
-	}
 
-	// Only the periodic cycle may produce commands: every round is complete,
-	// so ActCon mirrors never trigger extra commands.
+	// Confirmations must not trigger extra commands: only whole rounds arrive.
 	time.Sleep(3 * interval)
 	if n := h.total(); n%points != 0 {
 		t.Errorf("server received %d commands, want a multiple of %d (command loop?)", n, points)
 	}
 
-	_ = srv.Close()
-	h2 := &msl5LikeServer{}
-	srv2 := startMSL5LikeServer(t, addr, h2)
-	defer srv2.Close()
+	_ = h.srv.Close()
+	h2 := startMSL5LikeServer(t, addr)
 	waitFor(t, "commands after reconnect", func() bool { return h2.total() >= points })
 }
 
 // TestNoCommandLoop: with a long period only the initial round is sent, even
-// though the server mirrors every command as ActCon.
+// though the server confirms every command.
 func TestNoCommandLoop(t *testing.T) {
 	addr := freeAddr(t)
-	h := &msl5LikeServer{}
-	srv := startMSL5LikeServer(t, addr, h)
-	defer srv.Close()
-
-	cli, snd, _, err := newClient(addr, 1, time.Hour, false, 100*time.Millisecond, logConfig{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cli.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		snd.Stop()
-		_ = cli.Close()
-	}()
+	h := startMSL5LikeServer(t, addr)
+	startClient(t, addr, time.Hour)
 
 	points := len(defaultCommandPoints())
 	waitFor(t, "initial round", func() bool { return h.total() >= points })

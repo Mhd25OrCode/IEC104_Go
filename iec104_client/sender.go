@@ -1,18 +1,20 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
 	"time"
 
-	"github.com/wendy512/go-iecp5/asdu"
-	"github.com/wendy512/go-iecp5/cs104"
+	"github.com/otfabric/go-iec60870-5/asdu"
+	iec104 "github.com/otfabric/go-iec60870-5/iec104"
 )
 
 const (
 	kickDebounce = 100 * time.Millisecond
 	warnInterval = 10 * time.Second
+	sendTimeout  = 5 * time.Second
 )
 
 var (
@@ -20,14 +22,18 @@ var (
 	lastWarn time.Time
 )
 
-// logSendError reports a failed send. Not-active / closed connections are
-// expected around reconnects and are dropped silently; a full buffer is
-// reported at most once per warnInterval.
+// logSendError reports a failed send. Not-connected / closed / not-started
+// errors are expected around reconnects and are dropped silently; a full send
+// window (timeout) is reported at most once per warnInterval.
 func logSendError(what string, err error) {
 	switch {
-	case errors.Is(err, cs104.ErrNotActive), errors.Is(err, cs104.ErrUseClosedConnection):
+	case errors.Is(err, context.Canceled),
+		errors.Is(err, iec104.ErrNotConnected),
+		errors.Is(err, iec104.ErrNotStarted),
+		errors.Is(err, iec104.ErrClosed),
+		errors.Is(err, iec104.ErrConnectionLost):
 		return
-	case errors.Is(err, cs104.ErrBufferFulled):
+	case errors.Is(err, context.DeadlineExceeded):
 		warnMu.Lock()
 		due := time.Since(lastWarn) >= warnInterval
 		if due {
@@ -35,7 +41,7 @@ func logSendError(what string, err error) {
 		}
 		warnMu.Unlock()
 		if due {
-			fmt.Printf("[client] warning: send buffer full, %s dropped\n", what)
+			fmt.Printf("[client] warning: send window full, %s dropped\n", what)
 		}
 	default:
 		fmt.Printf("[client] %s send failed: %v\n", what, err)
@@ -43,45 +49,45 @@ func logSendError(what string, err error) {
 }
 
 // commandPoint is one configured outgoing command. Value must match the type:
-// bool (C_SC), uint8 (C_DC, C_RC), int16 (C_SE_NA, C_SE_NB), float32 (C_SE_NC),
-// uint32 (C_BO).
+// bool (C_SC_NA_1), float32 (C_SE_TC_1), uint32 (C_BO_TA_1).
 type commandPoint struct {
 	Type  asdu.TypeID
-	IOA   asdu.InfoObjAddr
+	IOA   asdu.IOA
 	Value any
 }
 
-// defaultCommandPoints covers the seven command types MSL5 accepts.
+// defaultCommandPoints covers the three command types MSL5 accepts.
 func defaultCommandPoints() []commandPoint {
 	return []commandPoint{
-		{asdu.C_SC_NA_1, 100, false},
-		{asdu.C_DC_NA_1, 200, uint8(1)},
-		{asdu.C_RC_NA_1, 250, uint8(1)},
-		{asdu.C_SE_NA_1, 301, int16(0)},
-		{asdu.C_SE_NB_1, 303, int16(0)},
-		{asdu.C_SE_NC_1, 302, float32(0)},
-		{asdu.C_BO_NA_1, 400, uint32(0)},
+		{cmdSingle, 100, false},
+		{cmdSetFloat, 302, float32(0)},
+		{cmdBitstr, 400, uint32(0)},
 	}
+}
+
+// transport is the part of *client.Client the sender needs.
+type transport interface {
+	Send(ctx context.Context, a *asdu.ASDU) error
 }
 
 // sender sends the configured commands to MSL5 (COT Activation) while the
 // session is active.
 type sender struct {
-	conn      asdu.Connect
+	conn      transport
 	ca        asdu.CommonAddr
 	interval  time.Duration
 	onChange  bool
 	logFrames bool
 	image     *station // optional process image: last M_* value per CA + IOA
 
-	mu     sync.Mutex // guards points, stop, done
+	mu     sync.Mutex // guards points, cancel, done
 	points []commandPoint
-	stop   chan struct{} // nil = stopped
+	cancel context.CancelFunc // nil = stopped
 	done   chan struct{}
 	kick   chan struct{}
 }
 
-func newSender(conn asdu.Connect, ca asdu.CommonAddr, points []commandPoint, interval time.Duration, onChange, logFrames bool, image *station) *sender {
+func newSender(conn transport, ca asdu.CommonAddr, points []commandPoint, interval time.Duration, onChange, logFrames bool, image *station) *sender {
 	return &sender{
 		conn:      conn,
 		ca:        ca,
@@ -96,7 +102,7 @@ func newSender(conn asdu.Connect, ca asdu.CommonAddr, points []commandPoint, int
 
 // Set changes the value of a configured point and, if send-on-change is
 // enabled, requests a debounced send. It reports whether the point exists.
-func (s *sender) Set(ioa asdu.InfoObjAddr, v any) bool {
+func (s *sender) Set(ioa asdu.IOA, v any) bool {
 	s.mu.Lock()
 	found := false
 	for i := range s.points {
@@ -116,24 +122,25 @@ func (s *sender) Set(ioa asdu.InfoObjAddr, v any) bool {
 func (s *sender) Start() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stop != nil {
+	if s.cancel != nil {
 		return
 	}
-	s.stop = make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
 	s.done = make(chan struct{})
-	go s.loop(s.stop, s.done)
+	go s.loop(ctx, s.done)
 }
 
 // Stop ends sending and waits for the loop to exit; it is a no-op while stopped.
 func (s *sender) Stop() {
 	s.mu.Lock()
-	stop, done := s.stop, s.done
-	s.stop, s.done = nil, nil
+	cancel, done := s.cancel, s.done
+	s.cancel, s.done = nil, nil
 	s.mu.Unlock()
-	if stop == nil {
+	if cancel == nil {
 		return
 	}
-	close(stop)
+	cancel()
 	<-done
 }
 
@@ -145,7 +152,7 @@ func (s *sender) Kick() {
 	}
 }
 
-func (s *sender) loop(stop, done chan struct{}) {
+func (s *sender) loop(ctx context.Context, done chan struct{}) {
 	defer close(done)
 	// Drop a stale kick from an earlier session: with a period the round below
 	// covers it; without one, send-on-change starts from the next change.
@@ -156,24 +163,24 @@ func (s *sender) loop(stop, done chan struct{}) {
 
 	var tick <-chan time.Time
 	if s.interval > 0 {
-		s.sendAll()
+		s.sendAll(ctx)
 		t := time.NewTicker(s.interval)
 		defer t.Stop()
 		tick = t.C
 	}
 	for {
 		select {
-		case <-stop:
+		case <-ctx.Done():
 			return
 		case <-tick:
-			s.sendAll()
+			s.sendAll(ctx)
 		case <-s.kick:
 			select {
-			case <-stop:
+			case <-ctx.Done():
 				return
 			case <-time.After(kickDebounce):
 			}
-			s.sendAll()
+			s.sendAll(ctx)
 		}
 	}
 }
@@ -181,24 +188,26 @@ func (s *sender) loop(stop, done chan struct{}) {
 // sendAll sends one command per point. The points are snapshotted first; the
 // mutex is never held while sending. Each value comes from the monitoring image
 // when MSL5 reported one for the same CA + IOA. A failed send aborts the round.
-func (s *sender) sendAll() {
+func (s *sender) sendAll(ctx context.Context) {
 	s.mu.Lock()
 	points := append([]commandPoint(nil), s.points...)
 	s.mu.Unlock()
 
-	act := coa(asdu.Activation)
 	for _, p := range points {
-		v := s.commandValue(p)
-		p.Value = v
-		if err := s.send(p); err != nil {
-			if errors.Is(err, asdu.ErrTypeIDNotMatch) {
-				s.logf("command %v IOA=%d rejected by builder: %v\n", p.Type, p.IOA, err)
-				continue
-			}
+		p.Value = s.commandValue(p)
+		a, err := buildCommand(s.ca, p)
+		if err != nil {
+			s.logf("command %v IOA=%d rejected by builder: %v\n", p.Type, p.IOA, err)
+			continue
+		}
+		sctx, cancel := context.WithTimeout(ctx, sendTimeout)
+		err = s.conn.Send(sctx, a)
+		cancel()
+		if err != nil {
 			logSendError(p.Type.String(), err)
 			return
 		}
-		s.logf("TX %v %v CA=%d IOA=%d value=%v\n", p.Type, act, s.ca, p.IOA, v)
+		s.logf("TX %v %v CA=%d IOA=%d value=%v\n", p.Type, a.Cause, s.ca, p.IOA, p.Value)
 	}
 }
 
@@ -221,40 +230,36 @@ func (s *sender) logf(format string, args ...any) {
 	}
 }
 
-// send builds a fresh ASDU for p and sends it with COT Activation.
-func (s *sender) send(p commandPoint) error {
-	act := coa(asdu.Activation)
+// buildCommand builds a fresh ASDU for p with COT Activation. C_SE_TC_1 and
+// C_BO_TA_1 carry a CP56Time2a taken at build time; the library selects the
+// time-tagged type from the non-zero Time.
+func buildCommand(ca asdu.CommonAddr, p commandPoint) (*asdu.ASDU, error) {
+	var obj asdu.InformationObject
 	switch p.Type {
-	case asdu.C_SC_NA_1:
-		v, _ := p.Value.(bool)
-		return asdu.SingleCmd(s.conn, p.Type, act, s.ca, asdu.SingleCommandInfo{Ioa: p.IOA, Value: v})
-	case asdu.C_DC_NA_1:
-		v, _ := p.Value.(uint8)
-		return asdu.DoubleCmd(s.conn, p.Type, act, s.ca, asdu.DoubleCommandInfo{Ioa: p.IOA, Value: asdu.DoubleCommand(s.clamp2bit(p, v))})
-	case asdu.C_RC_NA_1:
-		v, _ := p.Value.(uint8)
-		return asdu.StepCmd(s.conn, p.Type, act, s.ca, asdu.StepCommandInfo{Ioa: p.IOA, Value: asdu.StepCommand(s.clamp2bit(p, v))})
-	case asdu.C_SE_NA_1:
-		v, _ := p.Value.(int16)
-		return asdu.SetpointCmdNormal(s.conn, p.Type, act, s.ca, asdu.SetpointCommandNormalInfo{Ioa: p.IOA, Value: asdu.Normalize(v)})
-	case asdu.C_SE_NB_1:
-		v, _ := p.Value.(int16)
-		return asdu.SetpointCmdScaled(s.conn, p.Type, act, s.ca, asdu.SetpointCommandScaledInfo{Ioa: p.IOA, Value: v})
-	case asdu.C_SE_NC_1:
-		v, _ := p.Value.(float32)
-		return asdu.SetpointCmdFloat(s.conn, p.Type, act, s.ca, asdu.SetpointCommandFloatInfo{Ioa: p.IOA, Value: v})
-	case asdu.C_BO_NA_1:
-		v, _ := p.Value.(uint32)
-		return asdu.BitsString32Cmd(s.conn, p.Type, act, s.ca, asdu.BitsString32CommandInfo{Ioa: p.IOA, Value: v})
+	case cmdSingle:
+		v, ok := p.Value.(bool)
+		if !ok {
+			return nil, fmt.Errorf("value %T, want bool", p.Value)
+		}
+		obj = asdu.SingleCommand{IOA: p.IOA, Value: v}
+	case cmdSetFloat:
+		v, ok := p.Value.(float32)
+		if !ok {
+			return nil, fmt.Errorf("value %T, want float32", p.Value)
+		}
+		obj = asdu.SetpointFloat{IOA: p.IOA, Value: v, Time: asdu.Now()}
+	case cmdBitstr:
+		v, ok := p.Value.(uint32)
+		if !ok {
+			return nil, fmt.Errorf("value %T, want uint32", p.Value)
+		}
+		obj = asdu.BitstringCommand{IOA: p.IOA, Value: v, Time: asdu.Now()}
+	default:
+		return nil, fmt.Errorf("unsupported command type %v", p.Type)
 	}
-	return asdu.ErrTypeIDNotMatch
-}
-
-// clamp2bit limits a double/step command value to 0..3.
-func (s *sender) clamp2bit(p commandPoint, v uint8) uint8 {
-	if v > 3 {
-		s.logf("%v IOA=%d value %d out of range, clamped to 3\n", p.Type, p.IOA, v)
-		return 3
+	a := asdu.New(asdu.CauseActivation, ca, obj)
+	if a.Type != p.Type {
+		return nil, fmt.Errorf("built %v, want %v", a.Type, p.Type)
 	}
-	return v
+	return a, nil
 }

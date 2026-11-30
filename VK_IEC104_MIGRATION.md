@@ -4,8 +4,8 @@
 |---|---|
 | **Target repository** | `Mhd25OrCode/IEC104_Go`, folder `iec104_client/` |
 | **Counterpart** | MSL5, branch `iec-104-new` (`src/packages/iec104`, `src/apps/backend/internal/device/iec104`) |
-| **Protocol library** | `github.com/wendy512/go-iecp5 v1.2.5` (pinned in `iec104_client/go.mod`) |
-| **Status** | Implemented in `iec104_client/` (reporter removed, `sender.go` and `station` monitoring image added) |
+| **Protocol library** | ~~`github.com/wendy512/go-iecp5 v1.2.5`~~ — superseded: VK now uses `github.com/otfabric/go-iec60870-5 v0.10.0` and only six ASDU types (see `README.md`, `docs/architecture.md`) |
+| **Status** | **Historical.** Describes the earlier seven-command/six-monitoring contract; the current contract is in `README.md` |
 | **Related MSL5 docs** | `docs/adr/0005-iec104-msl5-als-server.md`, `docs/iec104-vk-implementation-handoff.md` (direction outdated), `docs/iec104-out-v1.md` (direction outdated) |
 
 This document is an **implementation specification for the VK development team**. It describes
